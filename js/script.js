@@ -15,12 +15,15 @@ let testInProgress = false;
 let speedTest = null;
 let speedTestTimeout = null;
 let networkChart = null;
+let forecastChart = null;
+let latestForecastData = null;
 let connectivityMap = null;
 let userMarker = null;
 let savedMarkers = [];
 let sessionTimer = null;
 let sessionStartTime = Date.now();
 let lastTestTime = null;
+let lastCompletedDiagnostic = null;
 let downtimeSeconds = 0;
 let currentLocation = null;
 let sessionTests = [];
@@ -40,19 +43,31 @@ let currentMetrics = {
     score: 0
 };
 
-// ─── Metric Units ─────────────────────────────────────
-const METRIC_UNITS = Object.freeze({
-    download: "Mbps",
-    download_mbps: "Mbps",
-    upload: "Mbps",
-    upload_mbps: "Mbps",
-    ping: "ms",
-    ping_ms: "ms",
-    jitter: "ms",
-    jitter_ms: "ms",
-    packetLoss: "%",
-    packet_loss: "%"
-});
+// ─── Metric Units (loaded from js/metrics.js) ──────────
+const _metrics =
+    typeof require === "function"
+        ? require("./metrics.js")
+        : {
+            METRIC_UNITS: globalThis.METRIC_UNITS,
+            isValidMetric: globalThis.isValidMetric,
+            safeNumber: globalThis.safeNumber,
+            firstValid: globalThis.firstValid,
+            isValidMetricNumber: globalThis.isValidMetricNumber,
+            formatNumber: globalThis.formatNumber,
+            formatMetric: globalThis.formatMetric,
+            formatNetworkMetric: globalThis.formatNetworkMetric
+        };
+
+var {
+    METRIC_UNITS,
+    isValidMetric,
+    safeNumber,
+    firstValid,
+    isValidMetricNumber,
+    formatNumber,
+    formatMetric,
+    formatNetworkMetric
+} = _metrics;
 
 const ANOMALY_METRIC_LABELS = Object.freeze({
     download_mbps: "Download speed",
@@ -61,29 +76,6 @@ const ANOMALY_METRIC_LABELS = Object.freeze({
     jitter_ms: "Jitter",
     packet_loss: "Packet loss"
 });
-
-/* =========================================================
-   HELPERS
-   ========================================================= */
-
-function isValidMetric(value) {
-    return value !== null &&
-        value !== undefined &&
-        value !== "" &&
-        typeof value !== "boolean" &&
-        Number.isFinite(Number(value));
-}
-
-function safeNumber(value, fallback = null) {
-    return isValidMetric(value) ? Number(value) : fallback;
-}
-
-function firstValid(...values) {
-    for (const value of values) {
-        if (isValidMetric(value)) return Number(value);
-    }
-    return null;
-}
 
 function setText(id, value) {
     const element = $(id);
@@ -109,67 +101,11 @@ function showToast(message) {
 
 // ─── Format Metric ─────────────────────────────────────
 
-function formatMetric(value, unitOrDecimals = "", decimals = 1) {
-    if (!isValidMetricNumber(value)) {
-        return "Unavailable";
-    }
-
-    // Maintain compatibility with existing formatMetric(value, 2) calls.
-    let unit = "";
-
-    if (typeof unitOrDecimals === "number") {
-        decimals = unitOrDecimals;
-    } else {
-        unit = unitOrDecimals || "";
-    }
-
-    const formatted = Number(value).toFixed(decimals);
-
-    return unit ? `${formatted} ${unit}` : formatted;
-}
-
-// ─── Metric Validation & Formatting Helpers ────────────
-
-/*
-   The shared, unit-tested scoring function from
-   js/connectivity-score.js. index.html loads that module before
-   this file, so the browser uses the global it defines; the Node
-   tests require it directly here.
-*/
-
+// ─── Shared Connectivity Score (loaded from js/connectivity-score.js) ──
 const sharedCalculateConnectivityScore =
     typeof calculateConnectivityScore !== "undefined"
         ? calculateConnectivityScore
         : require("./connectivity-score.js").calculateConnectivityScore;
-
-function isValidMetricNumber(value) {
-    if (
-        value === null ||
-        value === undefined ||
-        value === "" ||
-        typeof value === "boolean" ||
-        typeof value === "object" ||
-        (typeof value === "string" && value.trim() === "")
-    ) {
-        return false;
-    }
-
-    return Number.isFinite(Number(value));
-}
-
-
-function formatNumber(value, decimals = 1) {
-    if (!isValidMetricNumber(value)) {
-        return "--";
-    }
-
-    return Number(value).toFixed(decimals);
-}
-function formatNetworkMetric(metricType, value, decimals = 1) {
-    const unit = METRIC_UNITS[metricType] || "";
-
-    return formatMetric(value, unit, decimals);
-}
 /**
  * Mark the Start Test button as busy without using the `disabled`
  * attribute. A disabled button loses keyboard focus, which drops a
@@ -228,6 +164,7 @@ async function initializeApplication() {
 
     initializeMap();
     initializeChart();
+    checkBrowserCapabilities();
     loadSavedLocations();
 
     await loadNetworkHistory();
@@ -236,6 +173,7 @@ async function initializeApplication() {
     updateApplicationReadiness();
     updateAIAnalysis();
     updateAISectionsFromBackend();
+    loadConnectivityForecast();
     updateNetworkRecommendation();
 
     startSessionTimer();
@@ -253,6 +191,10 @@ function setupButtons() {
     $("exportCSV")?.addEventListener(
         "click",
         exportHistoryToCSV
+    );
+    $("exportJSON")?.addEventListener(
+      "click",
+       exportDiagnosticToJSON
     );
 
     $("historyRange")?.addEventListener("change", (event) => {
@@ -289,6 +231,12 @@ function setupButtons() {
         "click",
         findBetterArea
     );
+
+    $("forecastMetric")?.addEventListener("change", (event) => {
+        if (latestForecastData) {
+            updateForecastChart(latestForecastData, event.target.value);
+        }
+    });
 }
 
 const STATUS_INDICATOR_CLASSES = Object.freeze([
@@ -303,25 +251,25 @@ const STATUS_INDICATOR_CLASSES = Object.freeze([
     "poor"
 ]);
 
-function getBrowserConnection() {
-    if (typeof navigator === "undefined") return null;
+// ─── Network Status & Type Detection (loaded from js/network-status.js) ──
+const _networkStatus =
+    typeof require === "function"
+        ? require("./network-status.js")
+        : {
+            getBrowserConnection: globalThis.getBrowserConnection,
+            resolveNetworkType: globalThis.resolveNetworkType,
+            isDeviceOffline: globalThis.isDeviceOffline,
+            resolveConnectivityIndicator: globalThis.resolveConnectivityIndicator,
+            resolveDashboardDisplayState: globalThis.resolveDashboardDisplayState
+        };
 
-    return (
-        navigator.connection ||
-        navigator.mozConnection ||
-        navigator.webkitConnection ||
-        null
-    );
-}
-
-function isDeviceOffline(
-    connection = getBrowserConnection(),
-    isOnline = typeof navigator !== "undefined" && typeof navigator.onLine === "boolean"
-        ? navigator.onLine
-        : true
-) {
-    return resolveNetworkType(connection, isOnline).type === "Offline";
-}
+var {
+    getBrowserConnection,
+    resolveNetworkType,
+    isDeviceOffline,
+    resolveConnectivityIndicator,
+    resolveDashboardDisplayState
+} = _networkStatus;
 
 function clearLiveMetrics() {
     currentMetrics.download = null;
@@ -332,98 +280,6 @@ function clearLiveMetrics() {
     currentMetrics.score = 0;
     metricsRestoredFromHistory = false;
     offlineClearedMetrics = true;
-}
-
-function resolveConnectivityIndicator(
-    score,
-    { isOffline = false, isTesting = false } = {}
-) {
-    if (isOffline) {
-        return {
-            status: "Offline",
-            dotClass: "disconnected",
-            score: 0
-        };
-    }
-
-    const numericScore = Number.isFinite(Number(score))
-        ? Math.max(0, Number(score))
-        : 0;
-
-    if (isTesting) {
-        return {
-            status: "Testing",
-            dotClass: "testing",
-            score: numericScore
-        };
-    }
-
-    if (numericScore >= 80) {
-        return { status: "Excellent", dotClass: "excellent", score: numericScore };
-    }
-
-    if (numericScore >= 60) {
-        return { status: "Good", dotClass: "good", score: numericScore };
-    }
-
-    if (numericScore >= 40) {
-        return { status: "Fair", dotClass: "fair", score: numericScore };
-    }
-
-    if (numericScore > 0) {
-        return { status: "Poor", dotClass: "poor", score: numericScore };
-    }
-
-    return {
-        status: "Online",
-        dotClass: "connected",
-        score: 0
-    };
-}
-
-function resolveDashboardDisplayState(
-    metrics = {},
-    {
-        isOffline = false,
-        isTesting = false,
-        isHistoryRestored = false
-    } = {}
-) {
-    if (isOffline) {
-        return {
-            download: "Unavailable",
-            upload: "Unavailable",
-            ping: "Unavailable",
-            jitter: "Unavailable",
-            packetLoss: "Unavailable",
-            score: 0,
-            metricsSubtitle: "Offline — live measurements unavailable",
-            indicator: resolveConnectivityIndicator(0, {
-                isOffline: true,
-                isTesting
-            })
-        };
-    }
-
-    const score = Number.isFinite(Number(metrics.score))
-        ? Math.max(0, Number(metrics.score))
-        : sharedCalculateConnectivityScore(metrics);
-
-    return {
-        download: formatMetric(metrics.download),
-        upload: formatMetric(metrics.upload),
-        ping: formatMetric(metrics.ping),
-        jitter: formatMetric(metrics.jitter),
-        packetLoss: formatMetric(metrics.packetLoss),
-        score,
-        metricsSubtitle: isHistoryRestored
-            ? "Last recorded measurements (run a test for live metrics)"
-            : "Live performance measurements",
-        indicator: resolveConnectivityIndicator(score, {
-            isOffline: false,
-            isTesting
-        })
-    };
 }
 
 function applyConnectivityStatusIndicator(score = currentMetrics.score) {
@@ -522,6 +378,7 @@ function setupNetworkListeners() {
     window.addEventListener("resize", () => {
         connectivityMap?.invalidateSize();
         networkChart?.resize();
+        forecastChart?.resize();
     });
 
     setInterval(() => {
@@ -548,104 +405,7 @@ function updateNetworkStatus() {
  * @param {boolean} [isOnline=true] - Browser online status
  * @returns {{type: string, detail: string, isKnown: boolean, effectiveType: string|null}}
  */
-function resolveNetworkType(connection, isOnline = true) {
-    if (!isOnline) {
-        return {
-            type: "Offline",
-            detail: "No internet connection",
-            isKnown: true,
-            effectiveType: null
-        };
-    }
-
-    if (!connection || typeof connection !== "object") {
-        return {
-            type: "Unknown",
-            detail: "Network Information API not supported by browser",
-            isKnown: false,
-            effectiveType: null
-        };
-    }
-
-    const rawType = typeof connection.type === "string"
-        ? connection.type.toLowerCase().trim()
-        : "";
-
-    const rawEffectiveType = typeof connection.effectiveType === "string"
-        ? connection.effectiveType.toLowerCase().trim()
-        : null;
-
-    if (rawType === "none") {
-        return {
-            type: "Offline",
-            detail: "No active network connection",
-            isKnown: true,
-            effectiveType: null
-        };
-    }
-
-    if (rawType === "wifi" || rawType === "wlan") {
-        return {
-            type: "Wi-Fi",
-            detail: "Wi-Fi connection",
-            isKnown: true,
-            effectiveType: rawEffectiveType
-        };
-    }
-
-    if (rawType === "cellular" || rawType === "mobile" || rawType.startsWith("cellular")) {
-        const speedContext = rawEffectiveType
-            ? `Cellular (~${rawEffectiveType.toUpperCase()} speed tier, generation unverified)`
-            : "Cellular connection (generation unverified)";
-
-        return {
-            type: "Mobile",
-            detail: speedContext,
-            isKnown: true,
-            effectiveType: rawEffectiveType
-        };
-    }
-
-    if (rawType === "ethernet") {
-        return {
-            type: "Ethernet",
-            detail: "Wired ethernet connection",
-            isKnown: true,
-            effectiveType: rawEffectiveType
-        };
-    }
-
-    if (rawType === "bluetooth") {
-        return {
-            type: "Bluetooth",
-            detail: "Bluetooth tethering connection",
-            isKnown: true,
-            effectiveType: rawEffectiveType
-        };
-    }
-
-    if (rawType === "wimax") {
-        return {
-            type: "WiMAX",
-            detail: "WiMAX wireless connection",
-            isKnown: true,
-            effectiveType: rawEffectiveType
-        };
-    }
-
-    // When connection.type is missing, "other", "unknown", or unrecognized:
-    // Do NOT treat effectiveType (e.g. "3g" or "4g") as confirmed network type.
-    const speedTierNote = rawEffectiveType
-        ? `Estimated ~${rawEffectiveType.toUpperCase()} speed tier (medium unverified)`
-        : "Network type not reported by browser";
-
-    return {
-        type: "Unknown",
-        detail: speedTierNote,
-        isKnown: false,
-        effectiveType: rawEffectiveType
-    };
-}
+// resolveNetworkType is loaded from js/network-status.js
 
 function detectNetworkType() {
     const isOnline =
@@ -766,13 +526,83 @@ function ensureMapReady() {
    LOCATION
    ========================================================= */
 
-function detectLocation() {
-    if (!navigator.geolocation) {
+function checkStorageCapability(storage) {
+    if (storage === undefined) {
+        try {
+            storage = typeof globalThis !== "undefined" ? globalThis.localStorage : null;
+        } catch (_) {
+            storage = null;
+        }
+    }
+    if (
+        !storage ||
+        typeof storage.setItem !== "function" ||
+        typeof storage.removeItem !== "function"
+    ) {
+        return {
+            supported: false,
+            message: "Saved locations are unavailable because browser storage is not supported."
+        };
+    }
+
+    const probeKey = `__sca_storage_check_${Date.now()}_${Math.random().toString(36).slice(2)}`;
+    try {
+        storage.setItem(probeKey, "1");
+        storage.removeItem(probeKey);
+        return { supported: true, message: "Saved-location storage is available in this browser." };
+    } catch (error) {
+        try {
+            storage.removeItem(probeKey);
+        } catch (_) {
+            // Storage may be blocked entirely.
+        }
+        return {
+            supported: false,
+            message: "Saved locations are unavailable because browser storage is blocked or full."
+        };
+    }
+}
+
+function checkBrowserCapabilities() {
+    const geolocation = typeof navigator !== "undefined" ? navigator.geolocation : null;
+    const geolocationElement = $("geolocationCapability");
+    const storageElement = $("storageCapability");
+
+    if (geolocationElement) {
+        geolocationElement.textContent = geolocation &&
+            typeof geolocation.getCurrentPosition === "function"
+            ? "Location detection is supported. Your browser will ask before sharing your location."
+            : "Location detection is unavailable because this browser does not support geolocation.";
+    }
+
+    const storageResult = checkStorageCapability();
+    if (storageElement) storageElement.textContent = storageResult.message;
+
+    if (
+        geolocation &&
+        typeof navigator.permissions?.query === "function"
+    ) {
+        navigator.permissions.query({ name: "geolocation" }).then((permission) => {
+            if (permission.state === "denied" && geolocationElement) {
+                geolocationElement.textContent = "Location permission is blocked. Allow location access in browser site settings to use location detection.";
+            }
+        }).catch(() => {
+            // Permission queries are optional; the location request reports the actual outcome.
+        });
+    }
+}
+
+function detectLocation(geolocation = typeof navigator !== "undefined" ? navigator.geolocation : null) {
+    if (!geolocation || typeof geolocation.getCurrentPosition !== "function") {
         showToast("Geolocation is not supported.");
 
         setText(
             "locationResult",
             "Geolocation is not supported by this browser."
+        );
+        setText(
+            "geolocationCapability",
+            "Location detection is unavailable because this browser does not support geolocation."
         );
 
         return;
@@ -783,7 +613,7 @@ function detectLocation() {
         "Detecting your current location..."
     );
 
-    navigator.geolocation.getCurrentPosition(
+    geolocation.getCurrentPosition(
         (position) => {
             const latitude = position.coords.latitude;
             const longitude = position.coords.longitude;
@@ -828,6 +658,10 @@ function detectLocation() {
             if (error.code === 1) {
                 message =
                     "Location permission denied. Allow location access in your browser.";
+                setText(
+                    "geolocationCapability",
+                    "Location permission is blocked. Allow location access in browser site settings to use location detection."
+                );
             } else if (error.code === 2) {
                 message = "Location information is unavailable.";
             } else if (error.code === 3) {
@@ -1787,7 +1621,6 @@ async function startNetworkTest() {
     testInProgress = true;
     metricsRestoredFromHistory = false;
     offlineClearedMetrics = false;
-
     const button = $("startTest");
 
     // NEW: profile selection (null = original standard test)
@@ -1808,6 +1641,7 @@ async function startNetworkTest() {
             ? `Running ${profile.label} (about ${profile.estimated_seconds}s)...`
             : "Measuring download, upload, ping and jitter..."
     );
+    setText("dnsStatus", "Checking DNS on the server...");
 
     currentMetrics = {
         download: null,
@@ -1823,16 +1657,28 @@ async function startNetworkTest() {
     updateDashboard();
 
     try {
-        const [backendResult, bandwidthResult] =
+        void runBackendDnsCheck()
+            .then((dnsResult) => {
+                setText("dnsStatus", formatDnsStatus(dnsResult));
+            })
+            .catch(() => {
+                setText("dnsStatus", formatDnsStatus(null));
+            });
+
+        const [backendResult, bandwidthResult, protocolResult] =
             await Promise.all([
                 runBackendNetworkQualityTest(profile?.id ?? null),
                 runsBandwidth
                     ? runCloudflareBandwidthTest()
-                    : Promise.resolve(null)
+                    : Promise.resolve(null),
+                runNetworkProtocolTest()
             ]);
+
+
 
         if (abortTestIfOffline()) return;
 
+        setText("protocolStatus", formatProtocolSummary(protocolResult));
         applyBackendMetrics(backendResult);
         applyBandwidthMetrics(bandwidthResult);
 
@@ -1901,11 +1747,18 @@ async function startNetworkTest() {
 
         updateHistoryChart(sessionTests);
         updateSessionStatistics();
-
         // Do not save an empty record when every check failed.
         if (outcome?.state !== "error") {
             await saveNetworkTest(entry);
-        }
+
+            preserveLastCompletedDiagnostic(
+                outcome,
+                currentMetrics,
+                lastTestTime
+            );
+
+            await loadConnectivityForecast();
+     }
 
         setText("testMessage", describeOutcome(profile, outcome));
 
@@ -1916,6 +1769,7 @@ async function startNetworkTest() {
                     ? "Diagnostic failed."
                     : "Network test completed."
         );
+        
 
     } catch (error) {
         console.error("Network test failed:", error);
@@ -1946,6 +1800,13 @@ async function startNetworkTest() {
             updateNetworkStatus();
         }
     }
+}
+function preserveLastCompletedDiagnostic(outcome, metrics, timestamp) {
+    if (outcome?.state === "error") return;
+    lastCompletedDiagnostic = {
+        ...metrics,
+        timestamp
+    };
 }
 /* =========================================================
    DIAGNOSTIC PROFILES
@@ -2232,6 +2093,97 @@ async function runBackendNetworkQualityTest(profileId = null) {
 
         return null;
     }
+}
+
+async function runBackendDnsCheck() {
+    try {
+        const response = await fetch(
+            `${API_BASE}/dns-check`,
+            { method: "GET", cache: "no-store" }
+        );
+        if (!response.ok) {
+            throw new Error(`DNS check API returned ${response.status}`);
+        }
+        return await response.json();
+    } catch (error) {
+        console.warn("Backend DNS check unavailable:", error.message);
+        return null;
+    }
+}
+
+function formatDnsStatus(result) {
+    if (!result || typeof result !== "object") {
+        return "Server DNS: status unavailable.";
+    }
+
+    const duration = Number.isFinite(result.duration_ms)
+        ? ` in ${result.duration_ms} ms`
+        : "";
+
+    if (result.status === "ok") {
+        return `Server DNS: resolved${duration}.`;
+    }
+
+    const category = {
+        not_found: "hostname not found",
+        resolver_unavailable: "resolver unavailable",
+        capacity_exhausted: "diagnostic capacity reached",
+        timeout: "lookup timed out",
+        unknown: "lookup failed"
+    }[result.failure_category] || "lookup failed";
+
+    return `Server DNS: ${category}${duration}.`;
+} async function runNetworkProtocolTest() {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 5000);
+    try {
+        const response = await fetch(
+            `${API_BASE}/network-protocols`,
+            {
+                method: "GET",
+                cache: "no-store",
+                signal: controller.signal
+            }
+        );
+
+        if (!response.ok) {
+            throw new Error(`Network protocol API returned ${response.status}`);
+        }
+
+        return await response.json();
+    } catch (error) {
+        console.warn("Network protocol endpoint unavailable:", error.message);
+        return null;
+    } finally {
+        clearTimeout(timeout);
+    }
+}
+
+function formatProtocolSummary(result) {
+    if (!result || typeof result !== "object") {
+        return "Server IPv4/IPv6 status is unavailable.";
+    }
+
+    const describe = (protocol, check) => {
+        const label = protocol;
+        if (!check || typeof check !== "object") {
+            return `${label} status unknown`;
+        }
+        if (check.status === "available") {
+            return `${label} connected`;
+        }
+        if (check.status === "unsupported") {
+            return `${label} unsupported`;
+        }
+        const reason = {
+            dns_failure: "DNS lookup failed",
+            timeout: "connection timed out",
+            connection_failure: "connection failed"
+        }[check.reason] || "unavailable";
+        return `${label} ${reason}`;
+    };
+
+    return `Server: ${describe("IPv4", result.ipv4)} · ${describe("IPv6", result.ipv6)}`;
 }
 
 function applyBackendMetrics(data) {
@@ -2609,10 +2561,8 @@ function updateDashboard() {
             "Your device is offline. Connect to a network first."
         );
     }
-
     updateSessionStatistics();
 }
-
 /* =========================================================
    APPLICATION READINESS
    ========================================================= */
@@ -2933,6 +2883,410 @@ async function updateAISectionsFromBackend() {
     }
 }
 
+/* =========================================================
+   CONNECTIVITY FORECAST
+   ========================================================= */
+
+const FORECAST_METRIC_META = Object.freeze({
+    connectivity_score: { label: "Connectivity Score", unit: "/100", decimals: 1 },
+    download_mbps: { label: "Download Speed", unit: "Mbps", decimals: 1 },
+    upload_mbps: { label: "Upload Speed", unit: "Mbps", decimals: 1 },
+    ping_ms: { label: "Ping", unit: "ms", decimals: 1 },
+    jitter_ms: { label: "Jitter", unit: "ms", decimals: 1 },
+    packet_loss: { label: "Packet Loss", unit: "%", decimals: 2 }
+});
+
+function resolveForecastRiskMeta(level) {
+    const normalized = typeof level === "string" ? level.trim().toLowerCase() : "";
+    if (normalized === "high") {
+        return {
+            key: "high",
+            label: "High Risk",
+            iconClass: "fa-solid fa-triangle-exclamation"
+        };
+    }
+    if (normalized === "moderate") {
+        return {
+            key: "moderate",
+            label: "Moderate Risk",
+            iconClass: "fa-solid fa-circle-exclamation"
+        };
+    }
+    if (normalized === "low") {
+        return {
+            key: "low",
+            label: "Low Risk",
+            iconClass: "fa-solid fa-circle-check"
+        };
+    }
+    if (
+        normalized === "insufficient data" ||
+        normalized === "insufficient_data" ||
+        normalized === "insufficient"
+    ) {
+        return {
+            key: "insufficient",
+            label: "Insufficient Data",
+            iconClass: "fa-solid fa-circle-info"
+        };
+    }
+    return {
+        key: "unavailable",
+        label: "Pending Forecast",
+        iconClass: "fa-solid fa-circle-info"
+    };
+}
+
+function formatForecastRange(metricEntry, decimals = 1) {
+    if (!metricEntry || typeof metricEntry !== "object") return "Unavailable";
+    const predicted = safeNumber(metricEntry.predicted);
+    const lower = safeNumber(metricEntry.lower);
+    const upper = safeNumber(metricEntry.upper);
+    const unit = metricEntry.unit || "";
+
+    if (predicted === null) return "Unavailable";
+    const mainText = formatMetric(predicted, unit, decimals);
+    if (lower === null || upper === null) return mainText;
+    return `${mainText} (${lower.toFixed(decimals)} – ${upper.toFixed(decimals)})`;
+}
+
+function normalizeForecastResponse(payload) {
+    if (!payload || typeof payload !== "object" || !Array.isArray(payload.horizons)) {
+        return null;
+    }
+
+    const horizons = payload.horizons.filter(
+        (item) =>
+            item &&
+            typeof item.horizon === "string" &&
+            item.metrics &&
+            typeof item.metrics === "object"
+    );
+
+    if (horizons.length === 0) {
+        return null;
+    }
+
+    return {
+        success: Boolean(payload.success),
+        generated_at: payload.generated_at || null,
+        history_summary: payload.history_summary || {},
+        degradation_risk: payload.degradation_risk || {
+            level: "Insufficient Data",
+            score: null,
+            reasons: []
+        },
+        horizons
+    };
+}
+
+function updateForecastRiskBadge(risk) {
+    const badge = $("forecastRiskBadge");
+    const icon = $("forecastRiskIcon");
+    const text = $("forecastRiskText");
+    if (!badge || !text) return;
+
+    const meta = resolveForecastRiskMeta(risk?.level);
+    badge.dataset.risk = meta.key;
+
+    const score = safeNumber(risk?.score);
+    text.textContent =
+        score !== null &&
+        meta.key !== "unavailable" &&
+        meta.key !== "insufficient"
+            ? `${meta.label} (${Math.round(score)}/100)`
+            : meta.label;
+
+    if (icon) {
+        icon.className = meta.iconClass;
+    }
+}
+
+function updateForecastChart(forecastData, metricKey = "connectivity_score") {
+    const container = $("forecastChartContainer");
+    const canvas = $("forecastChart");
+    if (!container || !canvas) return;
+
+    const normalized = normalizeForecastResponse(forecastData);
+    if (!normalized) {
+        container.hidden = true;
+        return;
+    }
+
+    const meta = FORECAST_METRIC_META[metricKey] || FORECAST_METRIC_META.connectivity_score;
+    const points = normalized.horizons.map((item) => item.metrics?.[metricKey] || {});
+    const hasValues = points.some((m) => safeNumber(m.predicted) !== null);
+
+    if (!hasValues) {
+        container.hidden = true;
+        return;
+    }
+
+    container.hidden = false;
+    const baseline = safeNumber(points[0]?.baseline);
+    const labels = baseline !== null
+        ? ["Now", ...normalized.horizons.map((h) => `+${h.horizon}`)]
+        : normalized.horizons.map((h) => `+${h.horizon}`);
+
+    const predictedSeries = baseline !== null
+        ? [baseline, ...points.map((m) => safeNumber(m.predicted))]
+        : points.map((m) => safeNumber(m.predicted));
+
+    const upperSeries = baseline !== null
+        ? [baseline, ...points.map((m) => safeNumber(m.upper))]
+        : points.map((m) => safeNumber(m.upper));
+
+    const lowerSeries = baseline !== null
+        ? [baseline, ...points.map((m) => safeNumber(m.lower))]
+        : points.map((m) => safeNumber(m.lower));
+
+    canvas.setAttribute(
+        "aria-label",
+        `${meta.label} forecast chart across ${normalized.horizons.map((h) => h.horizon).join(", ")} horizons.`
+    );
+
+    if (typeof Chart === "undefined") {
+        return;
+    }
+
+    const context = canvas.getContext("2d");
+    if (!context) return;
+
+    if (forecastChart) {
+        forecastChart.data.labels = labels;
+        forecastChart.data.datasets[0].data = upperSeries;
+        forecastChart.data.datasets[1].data = lowerSeries;
+        forecastChart.data.datasets[2].label = `Predicted ${meta.label} (${meta.unit})`;
+        forecastChart.data.datasets[2].data = predictedSeries;
+        forecastChart.update();
+        return;
+    }
+
+    forecastChart = new Chart(context, {
+        type: "line",
+        data: {
+            labels,
+            datasets: [
+                {
+                    label: "Upper Confidence Bound",
+                    data: upperSeries,
+                    borderColor: "rgba(139, 92, 246, 0.35)",
+                    borderDash: [4, 4],
+                    borderWidth: 1.5,
+                    pointRadius: 0,
+                    fill: false,
+                    tension: 0.3
+                },
+                {
+                    label: "Lower Confidence Bound",
+                    data: lowerSeries,
+                    borderColor: "rgba(139, 92, 246, 0.35)",
+                    backgroundColor: "rgba(139, 92, 246, 0.14)",
+                    borderDash: [4, 4],
+                    borderWidth: 1.5,
+                    pointRadius: 0,
+                    fill: "-1",
+                    tension: 0.3
+                },
+                {
+                    label: `Predicted ${meta.label} (${meta.unit})`,
+                    data: predictedSeries,
+                    borderColor: "#7c3aed",
+                    backgroundColor: "rgba(124, 58, 237, 0.15)",
+                    borderWidth: 2.5,
+                    pointRadius: 4,
+                    pointHoverRadius: 6,
+                    fill: false,
+                    tension: 0.3
+                }
+            ]
+        },
+        options: {
+            responsive: true,
+            maintainAspectRatio: false,
+            interaction: { mode: "index", intersect: false },
+            plugins: {
+                legend: { display: true }
+            },
+            scales: {
+                y: {
+                    beginAtZero: true
+                }
+            }
+        }
+    });
+}
+
+function renderForecastSection(payload, unavailableMessage = null) {
+    const statusEl = $("forecastStatus");
+    const horizonsEl = $("forecastHorizons");
+    const reasonsEl = $("forecastRiskReasons");
+    const chartContainer = $("forecastChartContainer");
+    const normalized = normalizeForecastResponse(payload);
+
+    if (!normalized) {
+        latestForecastData = null;
+        updateForecastRiskBadge(null);
+        if (horizonsEl) {
+            while (horizonsEl.firstChild) horizonsEl.removeChild(horizonsEl.firstChild);
+        }
+        if (reasonsEl) {
+            while (reasonsEl.firstChild) reasonsEl.removeChild(reasonsEl.firstChild);
+            reasonsEl.hidden = true;
+        }
+        if (chartContainer) chartContainer.hidden = true;
+        if (statusEl) {
+            statusEl.textContent =
+                unavailableMessage ||
+                "Connectivity forecast is currently unavailable.";
+        }
+        return;
+    }
+
+    const summary = normalized.history_summary || {};
+    const totalRecords = safeNumber(summary.total_records, 0);
+    const hasHistory = totalRecords > 0;
+    const isFallback = !hasHistory || Boolean(summary.fallback_used) || summary.sufficient_history === false;
+
+    latestForecastData = normalized;
+    updateForecastRiskBadge(
+        isFallback
+            ? { level: "Insufficient Data", score: null }
+            : normalized.degradation_risk
+    );
+
+    if (statusEl) {
+        if (!hasHistory) {
+            statusEl.textContent =
+                "Not enough historical measurements yet. Run a connectivity test to start forecasting.";
+        } else if (isFallback) {
+            statusEl.textContent =
+                `Sparse-history fallback active (${totalRecords} saved measurement${totalRecords === 1 ? "" : "s"}). Confidence ranges narrow as more tests accumulate.`;
+        } else {
+            statusEl.textContent =
+                `Forecast computed from ${totalRecords} measurements across ${summary.window_count || 0} rolling time windows.`;
+        }
+    }
+
+    if (horizonsEl) {
+        while (horizonsEl.firstChild) horizonsEl.removeChild(horizonsEl.firstChild);
+
+        if (hasHistory) {
+            normalized.horizons.forEach((entry) => {
+            const card = document.createElement("article");
+            card.className = "forecast-horizon-card";
+
+            const header = document.createElement("div");
+            header.className = "forecast-horizon-header";
+
+            const title = document.createElement("h3");
+            title.className = "forecast-horizon-title";
+            title.textContent = `+${entry.horizon} Horizon`;
+
+            const riskLevel = isFallback
+                ? "Insufficient Data"
+                : (entry.degradation_risk?.level || "Insufficient Data");
+            const riskMeta = resolveForecastRiskMeta(riskLevel);
+            const miniBadge = document.createElement("span");
+            miniBadge.className = "forecast-risk-badge";
+            miniBadge.dataset.risk = riskMeta.key;
+            const miniIcon = document.createElement("i");
+            miniIcon.className = riskMeta.iconClass;
+            miniIcon.setAttribute("aria-hidden", "true");
+            const miniLabel = document.createElement("span");
+            miniLabel.textContent = riskMeta.label;
+            miniBadge.append(miniIcon, miniLabel);
+
+            header.append(title, miniBadge);
+
+            const scoreMetric = entry.metrics?.connectivity_score;
+            const scoreEl = document.createElement("div");
+            scoreEl.className = "forecast-horizon-score";
+            const predScore = safeNumber(scoreMetric?.predicted);
+            scoreEl.textContent =
+                predScore !== null ? `${predScore.toFixed(1)} / 100` : "Unavailable";
+
+            const rangeEl = document.createElement("p");
+            rangeEl.className = "forecast-horizon-range";
+            rangeEl.textContent =
+                predScore !== null
+                    ? `Range: ${formatForecastRange(scoreMetric, 1)}`
+                    : "Collect more measurements to project score range";
+
+            const list = document.createElement("dl");
+            list.className = "forecast-horizon-metrics";
+
+            const rows = [
+                ["Download", entry.metrics?.download_mbps, 1],
+                ["Upload", entry.metrics?.upload_mbps, 1],
+                ["Ping", entry.metrics?.ping_ms, 1],
+                ["Packet Loss", entry.metrics?.packet_loss, 2]
+            ];
+
+            rows.forEach(([label, metricVal, dec]) => {
+                const dt = document.createElement("dt");
+                dt.textContent = label;
+                const dd = document.createElement("dd");
+                const num = safeNumber(metricVal?.predicted);
+                dd.textContent =
+                    num !== null ? formatMetric(num, metricVal?.unit || "", dec) : "—";
+                list.append(dt, dd);
+            });
+
+                card.append(header, scoreEl, rangeEl, list);
+                horizonsEl.appendChild(card);
+            });
+        }
+    }
+
+    if (reasonsEl) {
+        while (reasonsEl.firstChild) reasonsEl.removeChild(reasonsEl.firstChild);
+        const reasons = Array.isArray(normalized.degradation_risk?.reasons)
+            ? normalized.degradation_risk.reasons
+            : [];
+        if (reasons.length > 0) {
+            reasons.forEach((reason) => {
+                const li = document.createElement("li");
+                li.textContent = `• ${reason}`;
+                reasonsEl.appendChild(li);
+            });
+            reasonsEl.hidden = false;
+        } else {
+            reasonsEl.hidden = true;
+        }
+    }
+
+    const selectedMetric = $("forecastMetric")?.value || "connectivity_score";
+    updateForecastChart(normalized, selectedMetric);
+}
+
+async function loadConnectivityForecast(horizons = "1h,6h,24h") {
+    try {
+        const params = new URLSearchParams({ horizons });
+        const response = await fetch(
+            `${API_BASE}/predict/forecast?${params.toString()}`,
+            { cache: "no-store" }
+        );
+        if (!response.ok) {
+            renderForecastSection(
+                null,
+                "Forecast service is currently unavailable."
+            );
+            return null;
+        }
+        const payload = await response.json();
+        renderForecastSection(payload);
+        return payload;
+    } catch (error) {
+        console.info("Backend connectivity forecast unavailable:", error.message);
+        renderForecastSection(
+            null,
+            "Forecast service is unavailable. Check backend connection."
+        );
+        return null;
+    }
+}
+
 function updateNetworkRecommendation() {
     let recommendation =
         "Continue monitoring your connection.";
@@ -3005,8 +3359,102 @@ async function saveNetworkTest(testData) {
             error.message
         );
     }
-}
 
+
+}
+function exportDiagnosticToJSON() {
+    if (!lastCompletedDiagnostic) {
+        showToast("No completed diagnostic available to export.");
+        return;
+    }
+
+    try {
+        const report = buildDiagnosticJSON(
+            lastCompletedDiagnostic
+        );
+
+        const json = JSON.stringify(report, null, 2);
+
+        const blob = new Blob(
+            [json],
+            { type: "application/json;charset=utf-8" }
+        );
+
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement("a");
+
+        link.href = url;
+        const timestamp = report.diagnostic.timestamp;
+
+const datePart =
+    typeof timestamp === "string" && timestamp.length >= 10
+        ? timestamp.slice(0, 10)
+        : new Date().toISOString().slice(0, 10);
+
+link.download = `connectivity-diagnostic-${datePart}.json`;
+
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+
+        URL.revokeObjectURL(url);
+
+        showToast("Diagnostic JSON exported successfully.");
+    } catch (error) {
+        console.error("JSON export failed:", error);
+        showToast("Could not export diagnostic JSON.");
+    }
+}
+function buildDiagnosticJSON(diagnostic, exportedAt = new Date().toISOString()) {
+    const toMetric = (value, max = Infinity) =>
+    typeof value === "number" &&
+    Number.isFinite(value) &&
+    value >= 0 &&
+    value <= max
+        ? value
+        : null;
+
+const metrics = {
+    download_mbps: toMetric(diagnostic.download),
+    upload_mbps: toMetric(diagnostic.upload),
+    ping_ms: toMetric(diagnostic.ping),
+    jitter_ms: toMetric(diagnostic.jitter),
+    packet_loss_percent: toMetric(diagnostic.packetLoss, 100),
+    connectivity_score: toMetric(diagnostic.score, 100)
+};
+
+
+    const availableMetrics = Object.values(metrics)
+        .filter(value =>
+            typeof value === "number" &&
+            Number.isFinite(value)
+        ).length;
+
+    return {
+        schema_version: "1.0.0",
+        exported_at: exportedAt,
+        diagnostic: {
+            status: "completed",
+            result_status: availableMetrics === Object.keys(metrics).length
+                ? "complete"
+                : "partial",
+            timestamp: diagnostic.timestamp,
+            network_type: diagnostic.networkType ?? "Unknown"
+        },
+        measurement_metadata: {
+            source: "Smart Connectivity Analyser",
+            units: {
+                download_mbps: "Mbps",
+                upload_mbps: "Mbps",
+                ping_ms: "ms",
+                jitter_ms: "ms",
+                packet_loss_percent: "%",
+                connectivity_score: "score"
+            }
+        },
+        metrics
+    };
+}
 /* =========================================================
    CSV EXPORT
    ========================================================= */
@@ -3214,6 +3662,8 @@ const smartConnectivity = {
     checkBackendHealth,
     loadNetworkHistory,
     detectLocation,
+    checkBrowserCapabilities,
+    checkStorageCapability,
     saveLocation,
     findBetterArea,
     startNetworkTest,
@@ -3228,7 +3678,12 @@ const smartConnectivity = {
     updateDashboard,
     updateNetworkStatus,
     resolveNetworkType,
-    detectNetworkType
+    detectNetworkType,
+    normalizeForecastResponse,
+    resolveForecastRiskMeta,
+    formatForecastRange,
+    loadConnectivityForecast,
+    renderForecastSection
 };
 
 /* ─── Browser Exports ───────────────────────────────── */
@@ -3239,6 +3694,8 @@ if (typeof window !== "undefined") {
     window.calculateConnectivityScore =
         sharedCalculateConnectivityScore;
 
+    window.buildDiagnosticJSON = buildDiagnosticJSON;
+    window.exportDiagnosticToJSON = exportDiagnosticToJSON;
     window.getConnectivityStatus =
         getConnectivityStatus;
 
@@ -3273,6 +3730,9 @@ if (typeof window !== "undefined") {
 
     window.detectNetworkType =
         detectNetworkType;
+
+    window.loadConnectivityForecast =
+        loadConnectivityForecast;
 }
 
 /* ─── Node.js Exports for Tests ─────────────────────── */
@@ -3293,6 +3753,8 @@ if (typeof module !== "undefined" && module.exports) {
         calculateConnectivityScore: sharedCalculateConnectivityScore,
         getConnectivityStatus,
         resolveConnectivityIndicator,
+        ..._metrics,
+        ..._networkStatus,
         resolveDashboardDisplayState,
         isDeviceOffline,
         clearLiveMetrics,
@@ -3303,10 +3765,23 @@ if (typeof module !== "undefined" && module.exports) {
         formatAnomalyMetric,
         loadNetworkHistory,
         normalizeHistoryItem,
+        buildDiagnosticJSON,
+        exportDiagnosticToJSON,
         applyHistoryMetricFilter,
         smartConnectivity,
+        detectLocation,
+        checkBrowserCapabilities,
+        checkStorageCapability,
         resolveNetworkType,
-        detectNetworkType
+        detectNetworkType,
+        formatDnsStatus,
+        normalizeForecastResponse,
+        resolveForecastRiskMeta,
+        formatForecastRange,
+        loadConnectivityForecast,
+        renderForecastSection,
+        formatProtocolSummary,
+        runNetworkProtocolTest
     };
 }
 /* =========================================================

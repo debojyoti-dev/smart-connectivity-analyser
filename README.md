@@ -117,6 +117,15 @@ Before running the project locally, make sure you have:
 - A modern web browser.
 - Visual Studio Code or another code editor (VS Code Live Server is recommended for the frontend).
 
+### Browser capabilities
+
+The dashboard checks only the browser features used by its location tools:
+
+- Location detection requires the Geolocation API and a secure context (HTTPS or localhost). The browser asks for permission when location detection is requested. If permission is denied, allow location access in the browser's site settings and try again. Browsers that do not expose geolocation cannot use location detection.
+- Saving map points requires writable browser local storage. Private browsing policies, disabled storage, or a full storage quota can make this unavailable; the dashboard reports this without disabling network tests, history, or other sections.
+
+These checks do not collect browser fingerprinting data or access location before the user selects **Detect Location**. Optional browser permission-state reporting may be unavailable; the result of the location request remains the source of truth.
+
 **Python compatibility:** PyTorch and other dependencies may have operating-system and Python-version requirements. If installation fails, check the dependency versions and use a supported Python environment.
 
 ## 🚀 Getting Started
@@ -215,6 +224,8 @@ Make sure the backend is running before using frontend features that require API
 | GET | `/api/health/ready` | Check whether required dependencies are available |
 | GET | `/api/ping` | Check basic API connectivity |
 | GET | `/api/network-quality` | Measure network quality using the backend ping test |
+| GET | `/api/dns-check` | Check whether the backend server can resolve a fixed hostname |
+| GET | `/api/network-protocols` | Check IPv4 and IPv6 connectivity independently |
 
 | GET | `/api/diagnostic-profiles` | List the available diagnostic profiles |
 | GET | `/api/network-quality` | Measure network quality using the backend ping test. Optional `?profile=<id>` runs a diagnostic profile |
@@ -230,12 +241,17 @@ For request schemas and interactive endpoint testing, open `/docs` while the loc
 
 `/api/health/live` returns `200 {"status":"alive"}` while the API process is running. `/api/health/ready` returns `200` when the existing SQLite history database is usable and `503` when it is not; its response contains `checks.database` and `optional.ai_models`. AI model availability is reported but does not change the status code, and neither endpoint runs network tests or model training.
 
+`GET /api/dns-check` reports whether the backend server can resolve a fixed public hostname and the lookup duration when available. The dashboard shows success, timeout, and resolver failure states alongside the network measurements. This diagnostic describes the backend host's resolver; it does not test the browser device's DNS settings.
+`GET /api/network-protocols` reports a top-level `connected` flag and independent `ipv4` and `ipv6` results for the backend server's outbound network. Each protocol has a `status` of `available`, `unavailable`, or `unsupported`; unavailable results use a safe `reason` such as `dns_failure`, `timeout`, or `connection_failure`. The check uses a fixed hostname and HTTPS port, and it does not change the existing `/api/network-quality` response. This is a reachability probe for the backend host; it does not verify every destination or measure the browser device's ISP route.
+
 `POST /api/network-test` validates its input and returns `422` with details for invalid requests:
 
 - At least one measurement (`download_mbps`, `upload_mbps`, `ping_ms`, `jitter_ms`, `packet_loss`, `connectivity_score`) is required. Any unavailable measurement may be `null`.
 - Speeds, ping, and jitter must not be negative. `packet_loss` and `connectivity_score` must be between 0 and 100.
 - `NaN`, `Infinity`, and boolean values are rejected.
-- `timestamp` must be an ISO 8601 date-time. If it is omitted, the server time is used.
+- `timestamp` must be an ISO 8601 date-time. If it is omitted, the current server time is used.
+
+**Timestamps:** records are stored in one canonical UTC form, the format of JavaScript's `toISOString()` (for example `2026-11-02T04:30:00.000Z`). A timestamp with an offset such as `+05:30` is converted to the same instant in UTC. A timestamp without `Z` or an offset is read as the server's local time, which is how older versions of the backend stored records. `GET /api/network-history` returns timestamps in the same UTC form, filters `range`, `start_date` and `end_date` by UTC instant (dates are UTC calendar days), and orders records by UTC instant, then by `id`. Existing records are never rewritten; a stored value that is not a valid date-time is still returned as stored, after all other records, but is left out of time filters and AI training data. The logic lives in `backend/timestamps.py`.
 - `latitude` (-90 to 90) and `longitude` (-180 to 180) must be provided together.
 - `network_type` is limited to 50 characters.
 
@@ -281,7 +297,36 @@ The application includes a HistGradientBoosting-based prediction component that 
 
 The application includes a Transformer Autoencoder that reconstructs network measurements and calculates a reconstruction error. The error is compared with a configured threshold to flag potentially unusual records.
 
-The detector has not yet been fully validated against labelled normal and anomalous examples. Threshold calibration and reproducible evaluation remain important areas for improvement.
+The detector has not yet been fully validated against labelled normal and anomalous examples.
+
+#### Threshold calibration
+
+`python backend/calibrate_anomaly.py` calibrates the threshold on data the model has not seen:
+
+1. Complete records are kept in chronological (UTC) order. The earliest 80% train the autoencoder and its scaler. The latest 20% are held out for validation, so no future record is used for training.
+2. Reconstruction errors are calculated on the held-out validation records.
+3. The threshold is computed from those validation errors with a configurable strategy:
+   - `percentile` (default, `--q 95`): the q-th percentile of validation errors. It makes no assumption about how errors are distributed, and by construction about (100 − q)% of normal validation records lie above it.
+   - `mean_std` (`--k 2`): mean + k·std, the previous method. It is only well founded for roughly Gaussian errors, and reconstruction errors are non-negative and right-skewed.
+   - `mad` (`--k 3`): median + k·1.4826·MAD, a robust version of `mean_std` that a few outliers hardly move.
+4. A report (`backend/anomaly_calibration_report.json`) records:
+   - training and validation counts and periods;
+   - error distributions;
+   - the selected threshold and how many records exceed it;
+   - a comparison of the strategies, including their stability across chronological validation folds;
+   - limitations.
+   
+   With `--labels labels.json` (timestamps mapped to `true`/`false`), it also reports precision, recall, F1, false positives and false negatives. Without labels, these metrics are not calculated.
+
+`q` must be between 0 and 100, and `k` must be a finite, non-negative number. A threshold that would be negative or non-finite is rejected before any training.
+
+By default the script only writes the report. `--save` publishes a new artifact set. It writes the model, scaler and calibration into a new directory, `backend/models/anomaly/<version>/`. Only once all three are complete does it switch to them, with a single atomic replace of `backend/models/anomaly/current.json`. That manifest records the SHA-256 of the set's model and scaler files.
+
+An interrupted save therefore leaves the previous set in service. The backend never serves a set whose files don't match the manifest. The two newest sets are kept. Until a set has been published, the backend uses the original `backend/models/anomaly_autoencoder.pt` and `scaler.json`.
+
+The calibration also stores the SHA-256 of its model and scaler. The backend uses the calibrated threshold only when both still match. Otherwise it falls back to the previous in-sample `mean + 2·std` threshold. `/api/ai/status` and `/api/ai/anomaly` report which one is in use (`threshold_source`, `threshold_method`), and `/api/ai/status` also reports the served `artifact_version`.
+
+`python backend/evaluate_ai.py` evaluates offline without changing any served files. It keeps the latest 20% of records as an independent test set. The earlier records are split chronologically into training records (model and scaler) and validation records (threshold calibration). Each strategy's threshold is computed on the validation errors only, then scored on the test errors (`threshold_calibration` in `backend/ai_evaluation_results.json`). Records are ordered by their real UTC instant, as in the backend.
 
 ## 🧪 Testing and Verification
 
