@@ -624,6 +624,58 @@ def test_api_reports_threshold_source(client, records, isolated_main, monkeypatc
     assert status["calibration"]["validation_records"] == 12
 
 
+@pytest.fixture
+def served_model(client, records, isolated_main, monkeypatch):
+    calibrate(records, isolated_main, save=True)
+    ready, message = main.load_ai_models()
+    monkeypatch.setattr(main, "AI_MODELS_READY", ready)
+    monkeypatch.setattr(main, "AI_MODELS_MESSAGE", message)
+    return client
+
+
+def test_zero_threshold_is_used_not_replaced_by_default(served_model, monkeypatch):
+    monkeypatch.setattr(main, "ai_anomaly_threshold", 0.0)
+
+    anomaly = served_model.get("/api/ai/anomaly").json()
+    status = served_model.get("/api/ai/status").json()["anomaly_model"]
+
+    assert anomaly["threshold"] == 0.0
+    assert status["threshold"] == 0.0
+    assert anomaly["threshold"] == status["threshold"]
+    # Any non-zero reconstruction error exceeds a zero threshold, so the
+    # decision must use 0.0 rather than the 0.05 default.
+    assert anomaly["reconstruction_error"] > 0.0
+    assert anomaly["anomaly"] is True
+
+
+def test_default_threshold_applies_only_when_none_is_set(served_model, monkeypatch):
+    monkeypatch.setattr(main, "ai_anomaly_threshold", None)
+
+    anomaly = served_model.get("/api/ai/anomaly").json()
+
+    assert anomaly["threshold"] == main.DEFAULT_ANOMALY_THRESHOLD == 0.05
+
+
+def test_calibrated_zero_threshold_is_served_end_to_end(
+    records, isolated_main, served_model, monkeypatch
+):
+    # Constant validation errors of zero give a zero percentile threshold,
+    # which the calibration accepts and the server must keep.
+    monkeypatch.setattr(cal, "percentile_threshold", lambda errors, q=95.0: 0.0)
+    monkeypatch.setitem(cal.THRESHOLD_STRATEGIES, "percentile", cal.percentile_threshold)
+    report = calibrate(records, isolated_main, save=True)
+    assert report["selected"]["threshold"] == 0.0
+
+    ready, _ = main.load_ai_models()
+    assert ready is True
+    assert main.ai_anomaly_threshold == 0.0
+    assert main.ai_anomaly_threshold_info["source"] == "validation_calibration"
+
+    anomaly = served_model.get("/api/ai/anomaly").json()
+    status = served_model.get("/api/ai/status").json()["anomaly_model"]
+    assert anomaly["threshold"] == status["threshold"] == 0.0
+
+
 # ------------------------------------------------------------
 # Atomic, versioned artifact sets
 # ------------------------------------------------------------

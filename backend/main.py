@@ -214,6 +214,8 @@ AI_CALIBRATION_PATH = AI_MODEL_DIR / "anomaly_calibration.json"
 AI_ANOMALY_ARTIFACT_DIR = AI_MODEL_DIR / "anomaly"
 
 LEGACY_THRESHOLD_METHOD = "mean_std(k=2) on training records"
+# Used only when no threshold has been set at all.
+DEFAULT_ANOMALY_THRESHOLD = 0.05
 
 ai_prediction_model = None
 ai_anomaly_model = None
@@ -234,7 +236,7 @@ def legacy_training_threshold(errors):
     """Pre-calibration threshold: mean + 2 std of in-sample errors."""
 
     if not errors:
-        return 0.05
+        return DEFAULT_ANOMALY_THRESHOLD
     mean_error = sum(errors) / len(errors)
     variance = sum(
         (value - mean_error) ** 2
@@ -1374,7 +1376,13 @@ def ai_anomaly():
             ai_scaler,
         )
 
-        threshold = float(ai_anomaly_threshold or 0.05)
+        # A calibrated threshold of exactly 0.0 is valid, so only a
+        # missing threshold falls back to the default (not a falsy one).
+        threshold = float(
+            DEFAULT_ANOMALY_THRESHOLD
+            if ai_anomaly_threshold is None
+            else ai_anomaly_threshold
+        )
         if not math.isfinite(threshold):
             raise ValueError("The anomaly threshold is not finite.")
         is_anomaly = reconstruction_error > threshold
