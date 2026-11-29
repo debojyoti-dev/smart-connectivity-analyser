@@ -280,6 +280,11 @@ instead and counts failed connections as lost probes. The response's
 `method` field is `icmp` or `tcp` so you can tell which was used. If every
 probe fails, the endpoint returns `503` instead of reporting 100% loss.
 
+The dashboard shows the method under the packet loss value. A TCP result is
+labelled "TCP connection failures, not ICMP packet loss", because the share
+of failed TCP connections is an estimate and not ICMP packet loss. Results
+restored from saved history have no recorded method and show no label.
+
 **Using a profile:** `GET /api/network-quality?profile=quick`. Without the
 `profile` parameter the endpoint behaves exactly as before, so existing callers
 keep working. An unknown profile returns `400` with the list of valid profile
