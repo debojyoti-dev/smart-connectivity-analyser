@@ -17,7 +17,7 @@ from pathlib import Path
 import sqlite3
 import json
 import math
-import os
+import shutil
 
 import torch
 import torch.nn as nn
@@ -44,7 +44,11 @@ MODEL_DIR.mkdir(parents=True, exist_ok=True)
 PREDICTION_MODEL_PATH = MODEL_DIR / "connectivity_predictor.pt"
 ANOMALY_MODEL_PATH = MODEL_DIR / "anomaly_autoencoder.pt"
 SCALER_PATH = MODEL_DIR / "scaler.json"
-CALIBRATION_PATH = MODEL_DIR / "anomaly_calibration.json"
+# Calibrated anomaly artifacts are published as versioned sets here
+# (see anomaly_calibration.publish_artifact_set). The flat
+# ANOMALY_MODEL_PATH / SCALER_PATH files are the legacy artifacts, served
+# only until a set has been published.
+ANOMALY_ARTIFACT_DIR = MODEL_DIR / "anomaly"
 CALIBRATION_REPORT_PATH = BASE_DIR / "backend" / "anomaly_calibration_report.json"
 
 
@@ -723,9 +727,7 @@ def calibrate_anomaly_model(
     data=None,
     labels=None,
     save=False,
-    model_path=None,
-    scaler_path=None,
-    calibration_path=None,
+    artifact_dir=None,
     strategies=calibration.DEFAULT_COMPARISON,
 ):
     """Train on the earliest records and calibrate on the held-out latest.
@@ -735,14 +737,13 @@ def calibrate_anomaly_model(
     validation records and are never estimated without labels.
 
     With ``save=True`` the model, its training-only scaler and the
-    calibration are written together, so the served threshold always
-    belongs to the served model and scaler.
+    calibration are written as one new versioned set under
+    ``artifact_dir`` and published atomically, so the served threshold,
+    model and scaler always belong together.
     """
 
     config = config or calibration.CalibrationConfig()
-    model_path = Path(model_path or ANOMALY_MODEL_PATH)
-    scaler_path = Path(scaler_path or SCALER_PATH)
-    calibration_path = Path(calibration_path or CALIBRATION_PATH)
+    artifact_dir = Path(artifact_dir or ANOMALY_ARTIFACT_DIR)
 
     if data is None:
         data = load_network_data()
@@ -847,32 +848,48 @@ def calibrate_anomaly_model(
     }
 
     if save:
-        model_path.parent.mkdir(parents=True, exist_ok=True)
-        temporary_model = model_path.with_suffix(model_path.suffix + ".tmp")
-        torch.save(model.state_dict(), temporary_model)
-        os.replace(temporary_model, model_path)
-        calibration.write_json_atomic(scaler_path, scaler)
-        calibration.write_json_atomic(
-            calibration_path,
-            calibration.build_calibration(
-                threshold=threshold,
-                config=config,
-                model_path=model_path,
-                scaler=scaler,
-                features=FEATURES,
-                training_records=len(training),
-                validation_records=len(validation),
-                validation_statistics=validation_statistics,
-                validation_exceedance=validation_exceedance,
-                training_period=report["training_period"],
-                validation_period=report["validation_period"],
-            ),
-        )
+        # Write a complete new artifact set that nothing serves yet, then
+        # publish it with one atomic manifest replace. If this is
+        # interrupted, the previously published set stays in service.
+        version = calibration.new_artifact_version(artifact_dir)
+        paths = calibration.artifact_set_paths(artifact_dir, version)
+        paths["directory"].mkdir(parents=True, exist_ok=False)
+
+        try:
+            torch.save(model.state_dict(), paths["model"])
+            calibration.write_json_atomic(paths["scaler"], scaler)
+            calibration.write_json_atomic(
+                paths["calibration"],
+                calibration.build_calibration(
+                    threshold=threshold,
+                    config=config,
+                    model_path=paths["model"],
+                    scaler=scaler,
+                    features=FEATURES,
+                    training_records=len(training),
+                    validation_records=len(validation),
+                    validation_statistics=validation_statistics,
+                    validation_exceedance=validation_exceedance,
+                    training_period=report["training_period"],
+                    validation_period=report["validation_period"],
+                ),
+            )
+            calibration.publish_artifact_set(artifact_dir, version)
+        except BaseException:
+            # Nothing was published: remove the partial set and keep
+            # serving the previous one.
+            shutil.rmtree(paths["directory"], ignore_errors=True)
+            raise
+
+        calibration.prune_artifact_sets(artifact_dir)
+
         report["saved"] = True
         report["artifacts"] = {
-            "model": str(model_path),
-            "scaler": str(scaler_path),
-            "calibration": str(calibration_path),
+            "version": version,
+            "manifest": str(artifact_dir / calibration.ARTIFACT_MANIFEST_NAME),
+            "model": str(paths["model"]),
+            "scaler": str(paths["scaler"]),
+            "calibration": str(paths["calibration"]),
         }
 
     return report
@@ -921,8 +938,9 @@ def train_anomaly_model(
         "final_loss": report["final_training_loss"],
         "threshold": report["selected"]["threshold"],
         "threshold_method": report["selected"]["method"],
-        "model_path": str(ANOMALY_MODEL_PATH),
-        "calibration_path": str(CALIBRATION_PATH),
+        "artifact_version": report["artifacts"]["version"],
+        "model_path": report["artifacts"]["model"],
+        "calibration_path": report["artifacts"]["calibration"],
     }
 
 # ============================================================

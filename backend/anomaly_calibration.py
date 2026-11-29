@@ -39,11 +39,16 @@ pipeline (NumPy only, no PyTorch), so they can be tested in isolation:
 * ``labelled_metrics``: precision, recall and F1 **only** when labels are
   provided. Without labels nothing is calculated (``None``), so no
   performance figure is ever invented.
+* ``evaluate_on_test``: thresholds calibrated on validation errors are
+  scored on a separate, later test period (used by ``evaluate_ai.py``).
 * Calibration artifacts: the selected threshold is saved with the SHA-256
   of the model file and of the scaler it was computed with.
   ``load_calibration`` refuses the threshold if either no longer matches,
   so a retrained model or scaler can never be paired with a stale
   threshold.
+* Versioned artifact sets: model, scaler and calibration are written to
+  a new directory and published with one atomic manifest replace, so an
+  interrupted save never leaves a mismatched model and scaler in service.
 """
 
 from __future__ import annotations
@@ -52,6 +57,9 @@ import hashlib
 import json
 import math
 import os
+import re
+import shutil
+import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -156,23 +164,59 @@ def _finite_errors(errors):
     return values
 
 
+def _number(value, name):
+    """``value`` as a finite float; booleans and non-numbers are rejected."""
+
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be a number, not a boolean.")
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"{name} must be a number.") from None
+    if not math.isfinite(number):
+        raise ValueError(f"{name} must be a finite number.")
+    return number
+
+
+def _multiplier(k):
+    k = _number(k, "Multiplier k")
+    if k < 0:
+        raise ValueError("Multiplier k must be finite and non-negative.")
+    return k
+
+
+def _checked_threshold(threshold):
+    threshold = float(threshold)
+    if not math.isfinite(threshold):
+        raise ValueError("Calculated threshold is not finite.")
+    if threshold < 0:
+        raise ValueError("Calculated threshold cannot be negative.")
+    return threshold
+
+
 def percentile_threshold(errors, q=95.0):
-    q = float(q)
+    q = _number(q, "Percentile q")
     if not 0.0 < q < 100.0:
         raise ValueError("Percentile q must be between 0 and 100.")
-    return float(np.percentile(_finite_errors(errors), q))
+    return _checked_threshold(np.percentile(_finite_errors(errors), q))
 
 
 def mean_std_threshold(errors, k=2.0):
+    k = _multiplier(k)
     values = _finite_errors(errors)
-    return float(values.mean() + float(k) * values.std())
+    with np.errstate(over="ignore"):  # Overflow gives inf, rejected below.
+        threshold = values.mean() + k * values.std()
+    return _checked_threshold(threshold)
 
 
 def mad_threshold(errors, k=3.0):
+    k = _multiplier(k)
     values = _finite_errors(errors)
     median = float(np.median(values))
     mad = float(np.median(np.abs(values - median)))
-    return median + float(k) * 1.4826 * mad
+    with np.errstate(over="ignore"):  # Overflow gives inf, rejected below.
+        threshold = median + k * 1.4826 * mad
+    return _checked_threshold(threshold)
 
 
 THRESHOLD_STRATEGIES = {
@@ -190,10 +234,13 @@ def calculate_threshold(errors, strategy="percentile", **params):
             f"Unknown threshold strategy '{strategy}'. "
             f"Choose one of: {', '.join(sorted(THRESHOLD_STRATEGIES))}."
         ) from None
-    threshold = function(errors, **params)
-    if not math.isfinite(threshold):
-        raise ValueError("Calculated threshold is not finite.")
-    return threshold
+    try:
+        threshold = function(errors, **params)
+    except TypeError as error:  # Unknown or missing parameter names.
+        raise ValueError(
+            f"Invalid parameters for threshold strategy '{strategy}': {error}"
+        ) from None
+    return _checked_threshold(threshold)
 
 
 def describe_strategy(strategy, params):
@@ -335,6 +382,40 @@ def threshold_stability(errors, strategy, params, folds=3, min_fold_size=5):
     }
 
 
+def evaluate_on_test(
+    validation_errors,
+    test_errors,
+    strategies=DEFAULT_COMPARISON,
+    test_labels=None,
+):
+    """Calibrate each strategy on validation errors, then score it on test.
+
+    The threshold is computed from ``validation_errors`` only. The test
+    errors come from a later, independent period and are never used to
+    choose a threshold, so the test figures are not optimistically biased.
+    """
+
+    _finite_errors(test_errors)
+    rows = []
+    for strategy, params in strategies:
+        threshold = calculate_threshold(validation_errors, strategy, **params)
+        rows.append(
+            {
+                "strategy": strategy,
+                "params": dict(params),
+                "label": describe_strategy(strategy, params),
+                "threshold": threshold,
+                "calibrated_on": "validation",
+                "validation": exceedance(validation_errors, threshold),
+                "test": exceedance(test_errors, threshold),
+                "test_labelled_metrics": labelled_metrics(
+                    test_errors, test_labels, threshold
+                ),
+            }
+        )
+    return rows
+
+
 # ------------------------------------------------------------
 # Artifacts
 # ------------------------------------------------------------
@@ -397,11 +478,176 @@ def build_calibration(
     }
 
 
+def fsync_file(path):
+    """Flush a written file to disk."""
+
+    # Opened for writing: Windows refuses fsync on read-only handles.
+    with open(path, "r+b") as file:
+        os.fsync(file.fileno())
+
+
 def write_json_atomic(path, payload):
+    """Write JSON so readers see either the old or the new file, never a mix."""
+
     path = Path(path)
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-    os.replace(temporary, path)
+    temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        with open(temporary, "w", encoding="utf-8") as file:
+            file.write(json.dumps(payload, indent=2) + "\n")
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(temporary, path)
+    finally:
+        if temporary.exists():
+            temporary.unlink()
+
+
+# ------------------------------------------------------------
+# Versioned artifact sets
+# ------------------------------------------------------------
+#
+# The model, scaler and calibration are three files, and several files
+# cannot be replaced in one atomic step. So each save writes a complete
+# new set into its own directory, which nothing serves yet:
+#
+#     models/anomaly/<version>/anomaly_autoencoder.pt
+#     models/anomaly/<version>/scaler.json
+#     models/anomaly/<version>/anomaly_calibration.json
+#
+# Only after all three files are written and flushed is the set
+# published, by atomically replacing ``models/anomaly/current.json``. That
+# manifest names the version and the SHA-256 of its model and scaler
+# files. An interrupted save therefore leaves the previous manifest, and
+# with it the previous complete set, in service. The server also checks
+# the hashes, so a set whose files were changed is never served.
+
+ARTIFACT_SET_SCHEMA_VERSION = 1
+ARTIFACT_MANIFEST_NAME = "current.json"
+MODEL_FILE_NAME = "anomaly_autoencoder.pt"
+SCALER_FILE_NAME = "scaler.json"
+CALIBRATION_FILE_NAME = "anomaly_calibration.json"
+KEEP_ARTIFACT_SETS = 2
+
+# "<sequence>-<UTC time>": the zero-padded sequence makes versions sort
+# in creation order even when several are created in the same second.
+_VERSION_PATTERN = re.compile(r"^\d{6}-\d{8}T\d{6}Z$")
+
+
+def _artifact_versions(root):
+    root = Path(root)
+    if not root.is_dir():
+        return []
+    return sorted(
+        entry.name
+        for entry in root.iterdir()
+        if entry.is_dir() and _VERSION_PATTERN.match(entry.name)
+    )
+
+
+def new_artifact_version(root):
+    """Next version name under ``root``, greater than every existing one."""
+
+    versions = _artifact_versions(root)
+    sequence = int(versions[-1].split("-", 1)[0]) + 1 if versions else 1
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    return f"{sequence:06d}-{stamp}"
+
+
+def artifact_set_paths(root, version):
+    directory = Path(root) / version
+    return {
+        "directory": directory,
+        "model": directory / MODEL_FILE_NAME,
+        "scaler": directory / SCALER_FILE_NAME,
+        "calibration": directory / CALIBRATION_FILE_NAME,
+    }
+
+
+def publish_artifact_set(root, version):
+    """Make a fully written set the served one (single atomic replace)."""
+
+    paths = artifact_set_paths(root, version)
+    for name in ("model", "scaler", "calibration"):
+        fsync_file(paths[name])
+
+    write_json_atomic(
+        Path(root) / ARTIFACT_MANIFEST_NAME,
+        {
+            "schema_version": ARTIFACT_SET_SCHEMA_VERSION,
+            "model": MODEL_NAME,
+            "version": version,
+            "model_sha256": file_sha256(paths["model"]),
+            "scaler_file_sha256": file_sha256(paths["scaler"]),
+            "published_at": datetime.now(timezone.utc)
+            .isoformat(timespec="seconds")
+            .replace("+00:00", "Z"),
+        },
+    )
+    return paths
+
+
+def resolve_artifact_set(root):
+    """Return ``(paths, None)`` for the published set, else ``(None, reason)``.
+
+    ``reason`` is ``None`` when nothing was ever published (use the legacy
+    flat files); otherwise it explains why the published set is unusable.
+    """
+
+    manifest_path = Path(root) / ARTIFACT_MANIFEST_NAME
+    if not manifest_path.exists():
+        return None, None
+
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        return None, f"Artifact manifest could not be read: {error}"
+
+    if (
+        not isinstance(manifest, dict)
+        or manifest.get("schema_version") != ARTIFACT_SET_SCHEMA_VERSION
+        or manifest.get("model") != MODEL_NAME
+    ):
+        return None, "Artifact manifest is not supported."
+
+    version = manifest.get("version")
+    if not isinstance(version, str) or not _VERSION_PATTERN.match(version):
+        return None, "Artifact manifest names an invalid version."
+
+    paths = artifact_set_paths(root, version)
+    for name in ("model", "scaler"):
+        if not paths[name].exists():
+            return None, f"Published artifact is missing: {paths[name]}"
+
+    try:
+        if file_sha256(paths["model"]) != manifest.get("model_sha256"):
+            return None, "Published model file does not match the manifest."
+        if file_sha256(paths["scaler"]) != manifest.get("scaler_file_sha256"):
+            return None, "Published scaler file does not match the manifest."
+    except OSError as error:
+        return None, f"Published artifacts could not be read: {error}"
+
+    return {**paths, "version": version}, None
+
+
+def prune_artifact_sets(root, keep=KEEP_ARTIFACT_SETS):
+    """Delete old, unpublished sets, keeping the newest ``keep`` (incl. current)."""
+
+    root = Path(root)
+    current, _ = resolve_artifact_set(root)
+    current_version = current["version"] if current else None
+
+    versions = _artifact_versions(root)[::-1]  # Newest first.
+    kept = set(versions[:keep])
+    if current_version:
+        kept.add(current_version)
+
+    for version in versions:
+        # Never delete a set newer than the published one: another save
+        # may still be writing it.
+        if version not in kept and (
+            current_version is not None and version < current_version
+        ):
+            shutil.rmtree(root / version, ignore_errors=True)
 
 
 def load_calibration(path, model_path, scaler, features):

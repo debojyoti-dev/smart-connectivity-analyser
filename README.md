@@ -302,7 +302,15 @@ The detector has not yet been fully validated against labelled normal and anomal
    
    With `--labels labels.json` (timestamps mapped to `true`/`false`), it also reports precision, recall, F1, false positives and false negatives. Without labels, these metrics are not calculated.
 
-By default the script only writes the report. `--save` replaces the served model, scaler and `backend/models/anomaly_calibration.json` together. The calibration stores the SHA-256 of the model file and the scaler it was computed with. The backend uses the calibrated threshold only when both still match. Otherwise it falls back to the previous in-sample `mean + 2·std` threshold. `/api/ai/status` and `/api/ai/anomaly` report which one is in use (`threshold_source`, `threshold_method`).
+`q` must be between 0 and 100, and `k` must be a finite, non-negative number. A threshold that would be negative or non-finite is rejected before any training.
+
+By default the script only writes the report. `--save` publishes a new artifact set. It writes the model, scaler and calibration into a new directory, `backend/models/anomaly/<version>/`. Only once all three are complete does it switch to them, with a single atomic replace of `backend/models/anomaly/current.json`. That manifest records the SHA-256 of the set's model and scaler files.
+
+An interrupted save therefore leaves the previous set in service. The backend never serves a set whose files don't match the manifest. The two newest sets are kept. Until a set has been published, the backend uses the original `backend/models/anomaly_autoencoder.pt` and `scaler.json`.
+
+The calibration also stores the SHA-256 of its model and scaler. The backend uses the calibrated threshold only when both still match. Otherwise it falls back to the previous in-sample `mean + 2·std` threshold. `/api/ai/status` and `/api/ai/anomaly` report which one is in use (`threshold_source`, `threshold_method`), and `/api/ai/status` also reports the served `artifact_version`.
+
+`python backend/evaluate_ai.py` evaluates offline without changing any served files. It keeps the latest 20% of records as an independent test set. The earlier records are split chronologically into training records (model and scaler) and validation records (threshold calibration). Each strategy's threshold is computed on the validation errors only, then scored on the test errors (`threshold_calibration` in `backend/ai_evaluation_results.json`). Records are ordered by their real UTC instant, as in the backend.
 
 ## 🧪 Testing and Verification
 

@@ -11,7 +11,9 @@ Run from the project root:
     # Report only: existing model files are not touched.
     python backend/calibrate_anomaly.py
 
-    # Report, and replace the served model, scaler and threshold together.
+    # Report, and publish a new model + scaler + threshold set. The set
+    # is written to backend/models/anomaly/<version>/ and served only
+    # once it is complete (atomic replace of backend/models/anomaly/current.json).
     python backend/calibrate_anomaly.py --save
 
     # Other strategies, split or labelled anomalies.
@@ -107,7 +109,7 @@ def parse_args(argv=None):
     parser.add_argument("--report", type=Path,
                         default=ai_engine.CALIBRATION_REPORT_PATH)
     parser.add_argument("--save", action="store_true",
-                        help="Replace the served model, scaler and calibration.")
+                        help="Publish a new model, scaler and calibration set.")
     return parser.parse_args(argv)
 
 
@@ -151,10 +153,11 @@ def main(argv=None):
         )
     print()
     print(f"Report: {args.report}")
-    print(
-        "Artifacts saved." if report["saved"]
-        else "Artifacts not changed (use --save to apply)."
-    )
+    if report["saved"]:
+        print(f"Artifacts published: version {report['artifacts']['version']}")
+        print(f"Manifest: {report['artifacts']['manifest']}")
+    else:
+        print("Artifacts not changed (use --save to apply).")
     return 0
 
 
